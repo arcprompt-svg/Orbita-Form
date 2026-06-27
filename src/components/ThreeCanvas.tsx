@@ -1,7 +1,34 @@
 import { useEffect, useRef, useState, MouseEvent } from "react";
 import * as THREE from "three";
-import { AppMode, Point2D, ModelParameters } from "../types";
-import { Grid, Eye, RotateCw, Trash2, Maximize2, Compass } from "lucide-react";
+import { AppMode, Point2D, ModelParameters, TextAnnotation } from "../types";
+import { Grid, Eye, RotateCw, Trash2, Maximize2, Compass, Magnet, MousePointerClick } from "lucide-react";
+
+/**
+ * Mathematically determines if a vertex is a sharp structural 'corner'
+ * or a soft smoothed subdivision 'fillet' based on vertex curvature.
+ */
+export function getVertexRole(points: Point2D[], idx: number): 'corner' | 'fillet' {
+  if (points.length < 3) return 'corner';
+  const prev = points[(idx - 1 + points.length) % points.length];
+  const curr = points[idx];
+  const next = points[(idx + 1) % points.length];
+
+  const v1 = { x: prev.x - curr.x, y: prev.y - curr.y };
+  const v2 = { x: next.x - curr.x, y: next.y - curr.y };
+
+  const len1 = Math.sqrt(v1.x * v1.x + v1.y * v1.y);
+  const len2 = Math.sqrt(v2.x * v2.x + v2.y * v2.y);
+
+  if (len1 === 0 || len2 === 0) return 'corner';
+
+  // Compute interior angle
+  const dot = v1.x * v2.x + v1.y * v2.y;
+  const cosAngle = dot / (len1 * len2);
+  const angle = Math.acos(Math.max(-1, Math.min(1, cosAngle))) * (180 / Math.PI);
+
+  // Smooth fillets have flat/obtuse angles (>= 135 degrees)
+  return angle >= 135 ? 'fillet' : 'corner';
+}
 
 interface ThreeCanvasProps {
   mode: AppMode;
@@ -14,6 +41,19 @@ interface ThreeCanvasProps {
   onDeletePoint: (id: string) => void;
   selectedPointId: string | null;
   onSelectPoint: (id: string | null) => void;
+  showGrid: boolean;
+  measurePointAId: string | null;
+  measurePointBId: string | null;
+  isMagnetMode: boolean;
+  annotations: TextAnnotation[];
+  onAddAnnotation?: (text: string, x: number, y: number) => void;
+  onDeleteAnnotation?: (id: string) => void;
+  activeAnnotationText: string | null;
+  setActiveAnnotationText: (text: string | null) => void;
+  isChamfering?: boolean;
+  chamferPointAId?: string | null;
+  chamferPointBId?: string | null;
+  chamferLength?: number;
 }
 
 export default function ThreeCanvas({
@@ -27,6 +67,19 @@ export default function ThreeCanvas({
   onDeletePoint,
   selectedPointId,
   onSelectPoint,
+  showGrid,
+  measurePointAId,
+  measurePointBId,
+  isMagnetMode,
+  annotations,
+  onAddAnnotation,
+  onDeleteAnnotation,
+  activeAnnotationText,
+  setActiveAnnotationText,
+  isChamfering = false,
+  chamferPointAId = null,
+  chamferPointBId = null,
+  chamferLength = 1.0,
 }: ThreeCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -35,15 +88,30 @@ export default function ThreeCanvas({
   const modelGroupRef = useRef<THREE.Group | null>(null);
   const sketchGroupRef = useRef<THREE.Group | null>(null);
   const pointsSpheresRef = useRef<{ [id: string]: THREE.Mesh }>({});
+  const gridHelperRef = useRef<THREE.GridHelper | null>(null);
 
   const [hoveredPoint, setHoveredPoint] = useState<string | null>(null);
   const [coords, setCoords] = useState<{ x: number; z: number }>({ x: 0, z: 0 });
   const [cameraView, setCameraView] = useState<'iso' | 'top' | 'front'>('iso');
+  const [isSnappedState, setIsSnappedState] = useState<boolean>(false);
 
   // Mouse rotation control for 3D model
   const isDraggingRef = useRef(false);
+  const isDraggingVertexRef = useRef(false);
+  const draggedVertexIdRef = useRef<string | null>(null);
   const previousMousePositionRef = useRef({ x: 0, y: 0 });
   const rotationRef = useRef({ x: 0.5, y: -0.5 }); // Initial angles
+
+  const annotationsRef = useRef(annotations);
+  const modeRef = useRef(mode);
+
+  useEffect(() => {
+    annotationsRef.current = annotations;
+  }, [annotations]);
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
 
   // Setup scene
   useEffect(() => {
@@ -81,7 +149,9 @@ export default function ThreeCanvas({
     // Add Grid
     const gridHelper = new THREE.GridHelper(40, 40, 0x3b82f6, 0x1e293b);
     gridHelper.position.y = -0.01; // Slightly below zero plane to prevent z-fighting
+    gridHelper.visible = showGrid;
     scene.add(gridHelper);
+    gridHelperRef.current = gridHelper;
 
     // Add Ambient Light
     const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
@@ -116,9 +186,10 @@ export default function ThreeCanvas({
       animationId = requestAnimationFrame(animate);
 
       if (rendererRef.current && sceneRef.current && cameraRef.current) {
+        const currentMode = modeRef.current;
         // Apply rotation to model group when in 3D (form/parametric) mode
         if (modelGroupRef.current) {
-          if (mode === 'sketch') {
+          if (currentMode === 'sketch') {
             // Keep sketch orientation flat
             modelGroupRef.current.rotation.set(0, 0, 0);
           } else {
@@ -128,6 +199,40 @@ export default function ThreeCanvas({
           }
         }
         rendererRef.current.render(sceneRef.current, cameraRef.current);
+
+        // Project annotations directly to screen coordinates for top-tier UI tracking
+        const currentAnns = annotationsRef.current;
+        if (containerRef.current) {
+          const width = containerRef.current.clientWidth;
+          const height = containerRef.current.clientHeight;
+          const tempV = new THREE.Vector3();
+
+          // Hide all annotation overlays if not in sketch mode
+          const overlays = document.querySelectorAll('[id^="ann-overlay-"]');
+          if (currentMode !== 'sketch') {
+            overlays.forEach((el) => {
+              (el as HTMLElement).style.display = 'none';
+            });
+          } else if (currentAnns) {
+            currentAnns.forEach((ann) => {
+              const el = document.getElementById(`ann-overlay-${ann.id}`);
+              if (el) {
+                tempV.set(ann.x, 0, ann.y);
+                tempV.project(cameraRef.current!);
+                const isBehind = tempV.z > 1;
+                if (isBehind) {
+                  el.style.display = 'none';
+                } else {
+                  const px = (tempV.x * 0.5 + 0.5) * width;
+                  const py = (-(tempV.y * 0.5) + 0.5) * height;
+                  el.style.left = `${px}px`;
+                  el.style.top = `${py}px`;
+                  el.style.display = 'flex';
+                }
+              }
+            });
+          }
+        }
       }
     };
     animate();
@@ -149,6 +254,13 @@ export default function ThreeCanvas({
       resizeObserver.disconnect();
     };
   }, []);
+
+  // Dynamically toggle grid helper visibility
+  useEffect(() => {
+    if (gridHelperRef.current) {
+      gridHelperRef.current.visible = showGrid;
+    }
+  }, [showGrid]);
 
   // Update Camera View preset
   const updateCameraPosition = (view: 'iso' | 'top' | 'front') => {
@@ -290,13 +402,23 @@ export default function ThreeCanvas({
       sketchGroupRef.current.add(line);
 
       // Draw active vertices as spheres
-      points.forEach((p) => {
+      points.forEach((p, idx) => {
         const isSelected = p.id === selectedPointId;
         const isHovered = p.id === hoveredPoint;
+        const role = getVertexRole(points, idx);
+
+        let col = 0x3b82f6; // Default Corner point color (Vibrant blue)
+        if (isSelected) {
+          col = 0xef4444; // Selected Crimson Red
+        } else if (isHovered) {
+          col = 0x10b981; // Hovered Emerald Green
+        } else if (role === 'fillet') {
+          col = 0xec4899; // Fillet/Curve Electric Pink
+        }
 
         const sphereGeo = new THREE.SphereGeometry(isSelected ? 0.35 : 0.25, 16, 16);
         const sphereMat = new THREE.MeshBasicMaterial({
-          color: isSelected ? 0xef4444 : isHovered ? 0x10b981 : 0x3b82f6,
+          color: col,
         });
 
         const sphere = new THREE.Mesh(sphereGeo, sphereMat);
@@ -306,8 +428,160 @@ export default function ThreeCanvas({
         // Store reference for raycasting vertices
         pointsSpheresRef.current[p.id] = sphere;
       });
+
+      // Draw active measurement visualization if both selected
+      if (measurePointAId && measurePointBId) {
+        const pA = points.find(p => p.id === measurePointAId);
+        const pB = points.find(p => p.id === measurePointBId);
+        if (pA && pB) {
+          const measurePoints = [
+            new THREE.Vector3(pA.x, 0.02, pA.y),
+            new THREE.Vector3(pB.x, 0.02, pB.y)
+          ];
+          const measureGeo = new THREE.BufferGeometry().setFromPoints(measurePoints);
+          const measureMat = new THREE.LineDashedMaterial({
+            color: 0xf59e0b, // Warm gold
+            dashSize: 0.3,
+            gapSize: 0.15,
+          });
+          const measureLine = new THREE.Line(measureGeo, measureMat);
+          measureLine.computeLineDistances();
+          sketchGroupRef.current.add(measureLine);
+
+          // Highlight concentric rings
+          const ringGeo = new THREE.RingGeometry(0.38, 0.45, 32);
+          const ringMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b, side: THREE.DoubleSide });
+          
+          const ringA = new THREE.Mesh(ringGeo, ringMat);
+          ringA.position.set(pA.x, 0.03, pA.y);
+          ringA.rotation.x = Math.PI / 2;
+          sketchGroupRef.current.add(ringA);
+
+          const ringB = new THREE.Mesh(ringGeo, ringMat);
+          ringB.position.set(pB.x, 0.03, pB.y);
+          ringB.rotation.x = Math.PI / 2;
+          sketchGroupRef.current.add(ringB);
+        }
+      }
+
+      // Draw active chamfer visualization if active and points selected
+      if (isChamfering && chamferPointAId && chamferPointBId) {
+        const pA = points.find(p => p.id === chamferPointAId);
+        const pB = points.find(p => p.id === chamferPointBId);
+        if (pA && pB) {
+          // Highlight nodes with Cyan rings
+          const ringGeo = new THREE.RingGeometry(0.38, 0.45, 32);
+          const ringMat = new THREE.MeshBasicMaterial({ color: 0x06b6d4, side: THREE.DoubleSide });
+          
+          const ringA = new THREE.Mesh(ringGeo, ringMat);
+          ringA.position.set(pA.x, 0.03, pA.y);
+          ringA.rotation.x = Math.PI / 2;
+          sketchGroupRef.current.add(ringA);
+
+          const ringB = new THREE.Mesh(ringGeo, ringMat);
+          ringB.position.set(pB.x, 0.03, pB.y);
+          ringB.rotation.x = Math.PI / 2;
+          sketchGroupRef.current.add(ringB);
+
+          // Compute chamfer preview segment
+          const N = points.length;
+          const idxA = points.findIndex(p => p.id === chamferPointAId);
+          const idxB = points.findIndex(p => p.id === chamferPointBId);
+          if (idxA !== -1 && idxB !== -1 && idxA !== idxB) {
+            const diff = Math.min(Math.abs(idxA - idxB), N - Math.abs(idxA - idxB));
+            const cLength = chamferLength || 1.0;
+            let previewPoints: THREE.Vector3[] = [];
+
+            if (diff === 2) {
+              // Find intermediate index C
+              let idxC = -1;
+              for (let i = 0; i < N; i++) {
+                if (i !== idxA && i !== idxB) {
+                  const adjA = (i - 1 + N) % N === idxA || (i + 1) % N === idxA;
+                  const adjB = (i - 1 + N) % N === idxB || (i + 1) % N === idxB;
+                  if (adjA && adjB) {
+                    idxC = i;
+                    break;
+                  }
+                }
+              }
+              if (idxC !== -1) {
+                const C = points[idxC];
+                const u = { x: pA.x - C.x, y: pA.y - C.y };
+                const v = { x: pB.x - C.x, y: pB.y - C.y };
+                const lenU = Math.sqrt(u.x * u.x + u.y * u.y);
+                const lenV = Math.sqrt(v.x * v.x + v.y * v.y);
+                if (lenU > 1e-4 && lenV > 1e-4) {
+                  const uHat = { x: u.x / lenU, y: u.y / lenU };
+                  const vHat = { x: v.x / lenV, y: v.y / lenV };
+                  const diffHat = { x: uHat.x - vHat.x, y: uHat.y - vHat.y };
+                  const lenDiffHat = Math.sqrt(diffHat.x * diffHat.x + diffHat.y * diffHat.y);
+                  if (lenDiffHat > 1e-4) {
+                    let d = cLength / lenDiffHat;
+                    const maxD = Math.min(lenU, lenV) * 0.45;
+                    if (d > maxD) d = maxD;
+                    const APrime = new THREE.Vector3(C.x + d * uHat.x, 0.03, C.y + d * uHat.y);
+                    const BPrime = new THREE.Vector3(C.x + d * vHat.x, 0.03, C.y + d * vHat.y);
+                    previewPoints = [APrime, BPrime];
+                  }
+                }
+              }
+            } else if (diff === 1) {
+              // Find virtual intersection corner
+              let idxPrev = -1;
+              let idxNext = -1;
+              if ((idxA + 1) % N === idxB) {
+                idxPrev = (idxA - 1 + N) % N;
+                idxNext = (idxB + 1) % N;
+              } else {
+                idxPrev = (idxB - 1 + N) % N;
+                idxNext = (idxA + 1) % N;
+              }
+              const P_prev = points[idxPrev];
+              const P_next = points[idxNext];
+              const dx1 = pA.x - P_prev.x;
+              const dy1 = pA.y - P_prev.y;
+              const dx2 = pB.x - P_next.x;
+              const dy2 = pB.y - P_next.y;
+              const D = -dx1 * dy2 + dx2 * dy1;
+              if (Math.abs(D) >= 1e-4) {
+                const t = (-(pB.x - pA.x) * dy2 + dx2 * (pB.y - pA.y)) / D;
+                const C = { x: pA.x + t * dx1, y: pA.y + t * dy1 };
+                const u = { x: P_prev.x - C.x, y: P_prev.y - C.y };
+                const v = { x: P_next.x - C.x, y: P_next.y - C.y };
+                const lenU = Math.sqrt(u.x * u.x + u.y * u.y);
+                const lenV = Math.sqrt(v.x * v.x + v.y * v.y);
+                if (lenU > 1e-4 && lenV > 1e-4) {
+                  const uHat = { x: u.x / lenU, y: u.y / lenU };
+                  const vHat = { x: v.x / lenV, y: v.y / lenV };
+                  const diffHat = { x: uHat.x - vHat.x, y: uHat.y - vHat.y };
+                  const lenDiffHat = Math.sqrt(diffHat.x * diffHat.x + diffHat.y * diffHat.y);
+                  if (lenDiffHat > 1e-4) {
+                    let d = cLength / lenDiffHat;
+                    const maxD = Math.min(lenU, lenV) * 0.45;
+                    if (d > maxD) d = maxD;
+                    const APrime = new THREE.Vector3(C.x + d * uHat.x, 0.03, C.y + d * uHat.y);
+                    const BPrime = new THREE.Vector3(C.x + d * vHat.x, 0.03, C.y + d * vHat.y);
+                    previewPoints = [APrime, BPrime];
+                  }
+                }
+              }
+            }
+
+            if (previewPoints.length === 2) {
+              const previewGeo = new THREE.BufferGeometry().setFromPoints(previewPoints);
+              const previewMat = new THREE.LineBasicMaterial({
+                color: 0x06b6d4, // Cyan
+                linewidth: 3,
+              });
+              const previewLine = new THREE.Line(previewGeo, previewMat);
+              sketchGroupRef.current.add(previewLine);
+            }
+          }
+        }
+      }
     }
-  }, [points, mode, selectedPointId, hoveredPoint]);
+  }, [points, mode, selectedPointId, hoveredPoint, measurePointAId, measurePointBId, isChamfering, chamferPointAId, chamferPointBId, chamferLength]);
 
   // Raycaster utility to find exact ground plane or vertex click
   const getRaycastData = (event: MouseEvent<HTMLDivElement>) => {
@@ -346,7 +620,50 @@ export default function ThreeCanvas({
     return null;
   };
 
+  // Helper for magnet snapping
+  const getMagnetSnappedCoords = (x: number, z: number, currentPointId: string | null = null): { x: number; z: number; isSnapped: boolean } => {
+    if (!isMagnetMode || points.length === 0) {
+      return { x, z, isSnapped: false };
+    }
+    
+    let nearestPt: Point2D | null = null;
+    let minDist = 0.5; // threshold of 0.5 units
+    
+    points.forEach((p) => {
+      if (currentPointId && p.id === currentPointId) return; // skip self
+      const dx = x - p.x;
+      const dy = z - p.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < minDist) {
+        minDist = dist;
+        nearestPt = p;
+      }
+    });
+    
+    if (nearestPt) {
+      return { x: (nearestPt as Point2D).x, z: (nearestPt as Point2D).y, isSnapped: true };
+    }
+    return { x, z, isSnapped: false };
+  };
+
   const handleMouseDown = (event: MouseEvent<HTMLDivElement>) => {
+    if (activeAnnotationText && mode === 'sketch') {
+      const rayData = getRaycastData(event);
+      if (rayData && rayData.type === 'plane') {
+        let finalX = rayData.point.x;
+        let finalZ = rayData.point.z;
+        if (snapToGrid) {
+          finalX = Math.round(finalX / gridSize) * gridSize;
+          finalZ = Math.round(finalZ / gridSize) * gridSize;
+        }
+        if (onAddAnnotation) {
+          onAddAnnotation(activeAnnotationText, finalX, finalZ);
+        }
+        setActiveAnnotationText(null);
+      }
+      return;
+    }
+
     if (mode !== 'sketch') {
       // Rotate 3D geometry
       isDraggingRef.current = true;
@@ -362,6 +679,9 @@ export default function ThreeCanvas({
 
     if (rayData.type === 'vertex') {
       onSelectPoint(rayData.id);
+      // Initiate dragging of the vertex
+      isDraggingVertexRef.current = true;
+      draggedVertexIdRef.current = rayData.id;
     } else if (rayData.type === 'plane') {
       // Clear selection if clicking on blank canvas
       onSelectPoint(null);
@@ -369,7 +689,12 @@ export default function ThreeCanvas({
       let finalX = rayData.point.x;
       let finalZ = rayData.point.z;
 
-      if (snapToGrid) {
+      // Apply Magnet Snapping
+      const snapResult = getMagnetSnappedCoords(finalX, finalZ);
+      if (snapResult.isSnapped) {
+        finalX = snapResult.x;
+        finalZ = snapResult.z;
+      } else if (snapToGrid) {
         finalX = Math.round(finalX / gridSize) * gridSize;
         finalZ = Math.round(finalZ / gridSize) * gridSize;
       }
@@ -396,16 +721,53 @@ export default function ThreeCanvas({
       return;
     }
 
+    // Handle dragging vertex directly on the plane
+    if (isDraggingVertexRef.current && draggedVertexIdRef.current && mode === 'sketch') {
+      const rayData = getRaycastData(event);
+      if (rayData && rayData.type === 'plane') {
+        let fx = rayData.point.x;
+        let fz = rayData.point.z;
+        
+        // Magnet snapping has higher priority than grid snapping
+        const snapResult = getMagnetSnappedCoords(fx, fz, draggedVertexIdRef.current);
+        if (snapResult.isSnapped) {
+          fx = snapResult.x;
+          fz = snapResult.z;
+          setIsSnappedState(true);
+        } else {
+          setIsSnappedState(false);
+          if (snapToGrid) {
+            fx = Math.round(fx / gridSize) * gridSize;
+            fz = Math.round(fz / gridSize) * gridSize;
+          }
+        }
+        
+        onUpdatePoint(draggedVertexIdRef.current, fx, fz);
+        setCoords({ x: fx, z: fz });
+      }
+      return;
+    }
+
     // Update coordinates and hovers
     const rayData = getRaycastData(event);
     if (rayData) {
       if (rayData.type === 'plane') {
         let fx = rayData.point.x;
         let fz = rayData.point.z;
-        if (snapToGrid) {
-          fx = Math.round(fx / gridSize) * gridSize;
-          fz = Math.round(fz / gridSize) * gridSize;
+        
+        const snapResult = getMagnetSnappedCoords(fx, fz);
+        if (snapResult.isSnapped) {
+          fx = snapResult.x;
+          fz = snapResult.z;
+          setIsSnappedState(true);
+        } else {
+          setIsSnappedState(false);
+          if (snapToGrid) {
+            fx = Math.round(fx / gridSize) * gridSize;
+            fz = Math.round(fz / gridSize) * gridSize;
+          }
         }
+        
         setCoords({ x: fx, z: fz });
         setHoveredPoint(null);
       } else if (rayData.type === 'vertex') {
@@ -413,6 +775,7 @@ export default function ThreeCanvas({
         const pMesh = pointsSpheresRef.current[rayData.id];
         if (pMesh) {
           setCoords({ x: pMesh.position.x, z: pMesh.position.z });
+          setIsSnappedState(false);
         }
       }
     }
@@ -420,6 +783,9 @@ export default function ThreeCanvas({
 
   const handleMouseUp = () => {
     isDraggingRef.current = false;
+    isDraggingVertexRef.current = false;
+    draggedVertexIdRef.current = null;
+    setIsSnappedState(false);
   };
 
   return (
@@ -434,6 +800,37 @@ export default function ThreeCanvas({
         onMouseLeave={handleMouseUp}
       />
 
+      {/* HTML Annotation Overlays */}
+      {mode === 'sketch' && annotations && annotations.map((ann) => (
+        <div
+          key={ann.id}
+          id={`ann-overlay-${ann.id}`}
+          className="absolute pointer-events-auto bg-slate-950/95 border border-emerald-500/50 hover:border-emerald-400 rounded-md px-2 py-1 text-[10px] text-emerald-100 font-mono shadow-lg flex items-center gap-2 -translate-x-1/2 -translate-y-1/2 transition-colors select-none z-20"
+          style={{ left: '0px', top: '0px', display: 'none' }}
+        >
+          <div className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+          <span className="font-semibold tracking-wide whitespace-nowrap">{ann.text}</span>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onDeleteAnnotation) onDeleteAnnotation(ann.id);
+            }}
+            className="text-slate-500 hover:text-red-400 font-bold text-xs leading-none"
+            title="Delete Annotation"
+          >
+            ×
+          </button>
+        </div>
+      ))}
+
+      {/* Annotation Placement Active Mode Prompts */}
+      {activeAnnotationText && mode === 'sketch' && (
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-amber-500 border border-amber-600 rounded-full px-4 py-2 text-xs text-slate-950 font-bold tracking-wide backdrop-blur-md shadow-xl flex items-center gap-2 pointer-events-none animate-pulse z-30 shadow-amber-500/20">
+          <MousePointerClick className="w-4 h-4 text-slate-950 animate-bounce" />
+          <span>Click on the sketch to place label: "{activeAnnotationText}"</span>
+        </div>
+      )}
+
       {/* Floating Canvas UI Overlays */}
       <div className="absolute top-4 left-4 flex flex-col gap-2 z-10 pointer-events-none">
         <div className="flex items-center gap-2 bg-slate-900/90 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-300 backdrop-blur pointer-events-auto">
@@ -445,7 +842,7 @@ export default function ThreeCanvas({
         </div>
 
         {/* Coords display */}
-        <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2.5 text-[11px] font-mono text-slate-400 backdrop-blur flex flex-col gap-1 w-36 pointer-events-auto">
+        <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2.5 text-[11px] font-mono text-slate-400 backdrop-blur flex flex-col gap-1 w-36 pointer-events-auto relative overflow-hidden">
           <div className="flex justify-between">
             <span>Grid X:</span>
             <span className="text-white font-semibold">{coords.x.toFixed(2)}</span>
@@ -454,6 +851,12 @@ export default function ThreeCanvas({
             <span>Grid Y:</span>
             <span className="text-white font-semibold">{coords.z.toFixed(2)}</span>
           </div>
+          {isSnappedState && (
+            <div className="mt-1 flex items-center justify-center gap-1 text-[9px] bg-amber-500/10 border border-amber-500/30 rounded py-0.5 text-amber-400 font-bold animate-pulse uppercase tracking-wider">
+              <Magnet className="w-2.5 h-2.5 text-amber-500" />
+              MAGNET SNAPPED
+            </div>
+          )}
         </div>
       </div>
 

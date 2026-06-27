@@ -23,9 +23,17 @@ export interface ModelParameters {
   bevelSegments: number;
 }
 
+export interface TextAnnotation {
+  id: string;
+  text: string;
+  x: number;
+  y: number;
+}
+
 export interface HistoryState {
   points: Point2D[];
   parameters: ModelParameters;
+  annotations?: TextAnnotation[];
 }
 
 export interface AIChatMessage {
@@ -51,5 +59,6 @@ export interface SavedProject {
   name: string;
   points: Point2D[];
   parameters: ModelParameters;
+  annotations?: TextAnnotation[];
   createdAt: string;
 }
